@@ -4,13 +4,16 @@ A small web dashboard for controlling the Docker containers on a home server. It
 
 ## Features
 
-- **System:** host CPU and RAM usage, each with a 2-minute chart, plus disk usage.
+- **System:** host CPU and RAM usage, each with a 2-minute chart sampled on the server, plus disk usage.
 - **Ports:** every host port published by a container. A port shows as *in use* when its container is running, and as *reserved* when its container is stopped but would claim the port on start.
 - **Containers:** running and stopped containers, grouped by Compose project, with a search box. Each one shows its status, uptime, exit code, health, out-of-memory kills, restart count, image, ID and ports.
-  - **Start / Stop:** press and hold for 1.5 s, so a stray click can't stop anything. The dashboard can't stop its own container.
-  - **CPU check:** measures one container's CPU on demand (about 1 s per container, so it isn't polled).
+  - **Start / Stop / Restart:** press and hold for 1.5 s, so a stray click can't stop anything. The dashboard can't stop or restart its own container.
+  - **CPU · RAM check:** measures one container's CPU and memory on demand (about 1 s per container, so it isn't polled).
   - **Logs:** streams the last 200 lines, then follows new output live.
   - **Terminal:** runs one-off shell commands inside a container (`sh -c`, 60 s limit). It isn't an interactive terminal, so `vim` and `top` won't work.
+- **Activity:** a log of every start, stop, restart and command: when, who and on which container. Behind Cloudflare Access, *who* is the logged-in email. It's kept in a Docker volume, so it survives redeploys.
+- **Version:** the footer shows which commit is running.
+- **Docker down:** if Docker is unreachable, the page still loads and says why.
 
 ## ⚠️ Security
 
@@ -66,7 +69,7 @@ npm install
 npm run dev
 ```
 
-Self-checks, run inside the container:
+Every push runs [CI](.github/workflows/ci.yml): it builds the image, runs the self-checks, and smoke-tests the app without Docker access. To run the self-checks yourself, inside the container:
 
 ```sh
 docker compose exec app python test_main.py
@@ -76,7 +79,7 @@ docker compose exec app python test_main.py
 
 ```
 backend/main.py        FastAPI app: API routes + serves the built frontend
-backend/test_main.py   assert-based checks (CPU % maths, port mapping)
+backend/test_main.py   assert-based checks (CPU % and memory maths, port mapping)
 frontend/src/main.jsx  the whole UI (React, no other runtime dependencies)
 frontend/src/style.css styles
 deploy/update.sh       pull-and-rebuild script for the server
@@ -87,11 +90,13 @@ Dockerfile             builds the frontend with Node, then runs it with Python
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/stats` | Host CPU %, memory and disk usage |
+| GET | `/api/health` | `{"status": "ok", "version": "<commit>"}` |
+| GET | `/api/stats` | Host CPU %, memory and disk usage, plus 2 minutes of CPU/RAM history |
 | GET | `/api/containers` | All containers with status, ports, health, … |
-| GET | `/api/containers/{id}/cpu` | One container's CPU % (takes ~1 s) |
+| GET | `/api/containers/{id}/usage` | One container's CPU % and memory in use (takes ~1 s) |
 | GET | `/api/containers/{id}/logs?tail=200` | Streams logs as plain text until the client disconnects |
-| POST | `/api/containers/{id}/start` · `/stop` | Start or stop a container |
+| POST | `/api/containers/{id}/start` · `/stop` · `/restart` | Start, stop or restart a container |
 | POST | `/api/containers/{id}/exec` | Run `{"cmd": "..."}` and return the output and exit code |
+| GET | `/api/audit?limit=100` | The action log, newest first |
 
 POST requests need the header `X-Requested-With: homeserver-dash`.

@@ -4,12 +4,14 @@ import './style.css'
 
 const HOLD_MS = 1500
 const STATS_MS = 2000
-const HISTORY = 60 // samples kept: 60 × 2 s = 2 min
+const HISTORY = 60 // chart width in samples; the server keeps the same 60 × 2 s = 2 min
 
 const gb = b => (b / 1024 ** 3).toFixed(1)
+const mb = b => `${Math.round(b / 1024 ** 2)} MB`
 const MAX_LOG_CHARS = 200_000 // keep the browser responsive on chatty containers
 
 const errorText = async r => (await r.json().catch(() => ({}))).detail || r.statusText
+const getJson = url => fetch(url).then(async r => (r.ok ? r.json() : Promise.reject(await errorText(r))))
 
 // Every state-changing request carries this header; the server rejects POSTs without it (cross-site protection).
 const post = (url, body) =>
@@ -70,7 +72,7 @@ function ContainerPanel({ c, onChange }) {
   const running = c.status === 'running'
   const action = running ? 'stop' : 'start'
 
-  const run = () => {
+  const run = action => {
     setBusy(true)
     post(`/api/containers/${c.id}/${action}`)
       .catch(e => alert(`Failed to ${action} ${c.name}: ${e}`))
@@ -97,7 +99,10 @@ function ContainerPanel({ c, onChange }) {
           <button className="btn" aria-expanded={open === 'terminal'} onClick={() => toggle('terminal')}>Terminal</button>
           {c.is_self
             ? <span className="muted self">this dashboard</span>
-            : <HoldButton onHold={run} disabled={busy} variant={action}>{busy ? '…' : running ? 'Stop' : 'Start'}</HoldButton>}
+            : <>
+              {running && <HoldButton onHold={() => run('restart')} disabled={busy} variant="restart">Restart</HoldButton>}
+              <HoldButton onHold={() => run(action)} disabled={busy} variant={action}>{busy ? '…' : running ? 'Stop' : 'Start'}</HoldButton>
+            </>}
         </div>
       </header>
       <dl className="meta">
@@ -105,7 +110,7 @@ function ContainerPanel({ c, onChange }) {
         <div><dt>ID</dt><dd className="mono">{c.id}</dd></div>
         <div><dt>Ports</dt><dd className="mono">{c.ports.map(p => `${p.host}→${p.target}/${p.proto}`).join(', ') || '—'}</dd></div>
         <div><dt>Restarts</dt><dd>{c.restart_count}</dd></div>
-        <div><dt>CPU</dt><dd><CpuCheck c={c} running={running} /></dd></div>
+        <div><dt>CPU · RAM</dt><dd><UsageCheck c={c} running={running} /></dd></div>
       </dl>
       {open === 'logs' && <LogViewer c={c} />}
       {open === 'terminal' && <Terminal c={c} running={running} />}
@@ -121,7 +126,7 @@ function PortsTable({ containers }) {
   if (rows.length === 0) return <p className="muted">No published ports.</p>
   return (
     <div className="table-wrap">
-      <table className="ports">
+      <table className="table">
         <thead>
           <tr><th scope="col">Host port</th><th scope="col" className="wide-only">Protocol</th><th scope="col">Container</th><th scope="col" className="wide-only">Container port</th><th scope="col">State</th></tr>
         </thead>
@@ -235,6 +240,35 @@ function Terminal({ c, running }) {
   )
 }
 
+// Who started/stopped/restarted what, and every command run; loaded only while the section is open.
+function ActivityLog() {
+  const [entries, setEntries] = useState(null)
+  const [error, setError] = useState(null)
+  usePoll(() => getJson('/api/audit?limit=100').then(d => { setEntries(d); setError(null) }).catch(e => setError(String(e))), 10000)
+  if (error) return <p role="alert" className="error">Error loading activity: {error}</p>
+  if (!entries) return <p className="muted">Loading…</p>
+  if (entries.length === 0) return <p className="muted">No actions yet.</p>
+  return (
+    <div className="table-wrap">
+      <table className="table">
+        <thead>
+          <tr><th scope="col">When</th><th scope="col">Who</th><th scope="col">Container</th><th scope="col">Action</th></tr>
+        </thead>
+        <tbody>
+          {entries.map((e, i) => (
+            <tr key={i}>
+              <td title={new Date(e.time).toLocaleString()}>{ago(e.time)} ago</td>
+              <td>{e.who}</td>
+              <td>{e.container}</td>
+              <td className="wrap">{e.action}{e.detail && <code className="mono"> {e.detail}</code>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
 // "3d 4h", "2h 15m", "40s": the two largest units are enough at a glance.
 function ago(iso) {
   let s = Math.max(0, Math.floor((Date.now() - new Date(iso)) / 1000))
@@ -245,28 +279,28 @@ function ago(iso) {
 }
 
 // On demand only: Docker needs ~1-2 s per container to measure CPU.
-function CpuCheck({ c, running }) {
+function UsageCheck({ c, running }) {
   const [state, setState] = useState({ busy: false, value: null, error: null })
   const check = () => {
     setState({ busy: true, value: null, error: null })
-    fetch(`/api/containers/${c.id}/cpu`)
-      .then(r => (r.ok ? r.json() : Promise.reject(r.statusText)))
-      .then(d => setState({ busy: false, value: d.cpu, error: null }))
+    getJson(`/api/containers/${c.id}/usage`)
+      .then(d => setState({ busy: false, value: d, error: null }))
       .catch(e => setState({ busy: false, value: null, error: String(e) }))
   }
+  const v = state.value
   return (
     <span className="cpu-check">
       <button className="btn small" onClick={check} disabled={!running || state.busy}>
         {state.busy ? 'Measuring…' : 'Check'}
       </button>
-      {state.value != null && <span>{state.value}%</span>}
+      {v && <span>{v.cpu}% · {v.mem ? mb(v.mem.used) : '—'}</span>}
       {state.error && <span role="alert" className="muted">failed: {state.error}</span>}
     </span>
   )
 }
 
 // Line chart of percentage history, fixed 0–100 scale, with a hover crosshair + tooltip.
-function Sparkline({ values, label }) {
+function Sparkline({ values, label, interval }) {
   const [hover, setHover] = useState(null)
   const W = 300, H = 80
   const x = i => (i / (HISTORY - 1)) * W
@@ -283,7 +317,7 @@ function Sparkline({ values, label }) {
   return (
     <div className="spark" onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
       <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img"
-        aria-label={`${label} over the last ${(HISTORY * STATS_MS) / 60000} minutes`}>
+        aria-label={`${label} over the last ${(HISTORY * interval) / 60} minutes`}>
         {[25, 50, 75].map(g => <line key={g} className="grid" x1="0" x2={W} y1={y(g)} y2={y(g)} />)}
         {values.length > 1 && <>
           <polygon className="area" points={`${x(offset)},${H} ${pts} ${W},${H}`} />
@@ -293,7 +327,7 @@ function Sparkline({ values, label }) {
       </svg>
       {hover != null && (
         <div className="tip" style={{ left: `${Math.min(85, Math.max(15, (x(hover + offset) / W) * 100))}%` }}>
-          {values[hover].toFixed(1)}% · {((values.length - 1 - hover) * STATS_MS) / 1000}s ago
+          {values[hover].toFixed(1)}% · {(values.length - 1 - hover) * interval}s ago
         </div>
       )}
     </div>
@@ -311,38 +345,28 @@ function StatTile({ title, value, detail, children }) {
   )
 }
 
+// The server samples CPU/RAM on its own clock and keeps the history, so every tab and every reload sees the same chart.
 function StatsBar() {
-  const [hist, setHist] = useState({ cpu: [], mem: [] })
   const [latest, setLatest] = useState(null)
   const [error, setError] = useState(null)
 
   usePoll(() =>
-    fetch('/api/stats')
-      .then(r => (r.ok ? r.json() : Promise.reject(r.statusText)))
-      .then(s => {
-        setLatest(s)
-        setError(null)
-        setHist(h => ({ cpu: [...h.cpu, s.cpu].slice(-HISTORY), mem: [...h.mem, s.mem.percent].slice(-HISTORY) }))
-      })
+    getJson('/api/stats')
+      .then(s => { setLatest(s); setError(null) })
       .catch(e => setError(String(e))), STATS_MS)
 
-  // Samples are assumed STATS_MS apart; a hidden period would break that, so start the history fresh.
-  useEffect(() => {
-    const reset = () => { if (document.hidden) setHist({ cpu: [], mem: [] }) }
-    document.addEventListener('visibilitychange', reset)
-    return () => document.removeEventListener('visibilitychange', reset)
-  }, [])
+  const h = latest?.history
 
   return (
     <>
       {error && <p role="alert" className="error">Error loading stats: {error}</p>}
       <div className="stats">
         <StatTile title="CPU" value={latest?.cpu}>
-          <Sparkline values={hist.cpu} label="CPU usage" />
+          <Sparkline values={h?.cpu ?? []} interval={h?.interval} label="CPU usage" />
         </StatTile>
         <StatTile title="RAM" value={latest?.mem.percent}
           detail={latest && `${gb(latest.mem.used)} / ${gb(latest.mem.total)} GB`}>
-          <Sparkline values={hist.mem} label="RAM usage" />
+          <Sparkline values={h?.mem ?? []} interval={h?.interval} label="RAM usage" />
         </StatTile>
         <StatTile title="Disk" value={latest?.disk.percent}
           detail={latest && `${gb(latest.disk.used)} / ${gb(latest.disk.total)} GB`}>
@@ -360,10 +384,12 @@ function App() {
   const [containers, setContainers] = useState(null)
   const [error, setError] = useState(null)
   const [query, setQuery] = useState('')
+  const [activityOpen, setActivityOpen] = useState(false)
+  const [version, setVersion] = useState(null)
+  useEffect(() => { getJson('/api/health').then(h => setVersion(h.version)).catch(() => {}) }, [])
 
   const load = () =>
-    fetch('/api/containers')
-      .then(r => (r.ok ? r.json() : Promise.reject(r.statusText)))
+    getJson('/api/containers')
       .then(d => { setContainers(d); setError(null) })
       .catch(e => setError(String(e)))
 
@@ -406,6 +432,13 @@ function App() {
           ))
       )}
       </section>
+      <section aria-labelledby="activity-h">
+        <details className="activity" onToggle={e => setActivityOpen(e.currentTarget.open)}>
+          <summary><h2 id="activity-h" className="section-title">Activity</h2></summary>
+          {activityOpen && <ActivityLog />}
+        </details>
+      </section>
+      <footer className="page-foot muted">Version {version ?? '…'}</footer>
     </main>
   )
 }

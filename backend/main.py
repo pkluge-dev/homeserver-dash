@@ -1,21 +1,62 @@
+import json
 import os
 import socket
+import threading
 import time
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 import docker
 import psutil
+import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
-app = FastAPI()
-client = docker.from_env()  # talks to the host daemon via the mounted /var/run/docker.sock
+SAMPLE_SECONDS = 2
+HISTORY = 60  # samples kept: 60 x 2 s = 2 min
+samples = deque(maxlen=HISTORY)  # appended by one thread, read by request threads; deque ops are thread-safe
+
+
+def sample_forever():
+    # One sampler for everyone: every browser tab sees the same numbers, and the history survives page reloads.
+    while True:
+        cpu = psutil.cpu_percent(interval=SAMPLE_SECONDS)  # blocks for exactly one sample window
+        samples.append({"cpu": cpu, "mem": psutil.virtual_memory().percent})
+
+
+@asynccontextmanager
+async def lifespan(app):
+    threading.Thread(target=sample_forever, daemon=True).start()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 # Docker sets a container's hostname to its short ID, which identifies the dashboard's own container.
 SELF_ID = socket.gethostname()
+VERSION = os.environ.get("GIT_SHA", "dev")  # baked in at build time by deploy/update.sh
+_client = None
+
+
+def docker_client():
+    # Connected lazily, so the page still loads (and says why) when the Docker daemon is unreachable.
+    global _client
+    if _client is None:
+        _client = docker.from_env()  # the host daemon, via the mounted /var/run/docker.sock
+    return _client
+
+
+@app.exception_handler(docker.errors.DockerException)
+@app.exception_handler(requests.exceptions.ConnectionError)
+async def docker_error(request: Request, e: Exception):
+    if isinstance(e, docker.errors.APIError):  # the daemon answered but refused, e.g. a port already in use
+        return JSONResponse({"detail": e.explanation or str(e)}, status_code=400)
+    return JSONResponse({"detail": "Docker is unreachable: is /var/run/docker.sock mounted and the daemon running?"}, status_code=503)
 
 
 @app.middleware("http")
@@ -29,7 +70,7 @@ async def require_csrf_header(request: Request, call_next):
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "version": VERSION}
 
 
 # A single host directory is bind-mounted read-only; statvfs on it reports the usage of the whole disk it lives on.
@@ -41,9 +82,10 @@ def stats():
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage(DISK_PATH)
     return {
-        "cpu": psutil.cpu_percent(interval=None),  # since previous call; the poll interval is the sample window
+        "cpu": samples[-1]["cpu"] if samples else None,
         "mem": {"percent": mem.percent, "used": mem.total - mem.available, "total": mem.total},
         "disk": {"percent": disk.percent, "used": disk.used, "total": disk.total},
+        "history": {"cpu": [x["cpu"] for x in samples], "mem": [x["mem"] for x in samples], "interval": SAMPLE_SECONDS},
     }
 
 
@@ -68,7 +110,7 @@ def port_map(c):
 def containers():
     # list() already inspects every container, so all fields below come at no extra cost.
     result = []
-    for c in client.containers.list(all=True):
+    for c in docker_client().containers.list(all=True):
         state = c.attrs["State"]
         result.append({
             "id": c.short_id,
@@ -90,7 +132,7 @@ def containers():
 
 def get_container(container_id):
     try:
-        return client.containers.get(container_id)
+        return docker_client().containers.get(container_id)
     except docker.errors.NotFound:
         raise HTTPException(404, "container not found")
 
@@ -106,13 +148,50 @@ def cpu_percent(s):
     return round(cpu_delta / sys_delta * cpus * 100, 1)
 
 
-@app.get("/api/containers/{container_id}/cpu")
-def container_cpu(container_id: str):
+def mem_usage(s):
+    """Memory in use from one Docker stats sample, same as `docker stats`: page cache that can be reclaimed doesn't count."""
+    m = s.get("memory_stats") or {}
+    if "usage" not in m:  # empty while a container is starting or stopping
+        return None
+    st = m.get("stats", {})
+    cache = st.get("inactive_file", st.get("total_inactive_file", 0))  # cgroup v2 / v1 names
+    return {"used": max(0, m["usage"] - cache), "limit": m.get("limit")}
+
+
+@app.get("/api/containers/{container_id}/usage")
+def container_usage(container_id: str):
     c = get_container(container_id)
     if c.status != "running":
         raise HTTPException(409, "container is not running")
     # Docker waits ~1-2 s to take two samples; FastAPI runs this sync handler in a thread, so other requests aren't blocked.
-    return {"cpu": cpu_percent(c.stats(stream=False))}
+    s = c.stats(stream=False)
+    return {"cpu": cpu_percent(s), "mem": mem_usage(s)}
+
+
+# shortcut: one JSON line per action, never rotated (about 200 bytes each); add rotation if it ever passes a few MB.
+AUDIT_FILE = Path(os.environ.get("AUDIT_FILE", Path(__file__).parent / "data" / "audit.jsonl"))
+audit_lock = threading.Lock()
+
+
+def audit(request: Request, container, action, detail=None):
+    # Behind Cloudflare Access this header holds the logged-in email. Requests that reach port 8000 directly
+    # could set it themselves, so it is only trustworthy once the published port is closed.
+    who = request.headers.get("Cf-Access-Authenticated-User-Email") or f"local ({request.client.host if request.client else '?'})"
+    entry = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "who": who,
+             "container": container.name, "action": action, "detail": detail}
+    with audit_lock:
+        AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with AUDIT_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+@app.get("/api/audit")
+def audit_log(limit: int = 100):
+    if not AUDIT_FILE.exists():
+        return []
+    with audit_lock, AUDIT_FILE.open(encoding="utf-8") as f:
+        last = deque(f, maxlen=max(1, min(limit, 1000)))
+    return [json.loads(line) for line in reversed(last)]  # newest first
 
 
 @app.get("/api/containers/{container_id}/logs")
@@ -142,17 +221,15 @@ class ExecRequest(BaseModel):
 
 
 @app.post("/api/containers/{container_id}/exec")
-def exec_command(container_id: str, body: ExecRequest):
+def exec_command(container_id: str, body: ExecRequest, request: Request):
     c = get_container(container_id)
     if c.status != "running":
         raise HTTPException(409, "container is not running")
     if not body.cmd.strip():
         raise HTTPException(422, "empty command")
+    audit(request, c, "exec", body.cmd)  # logged before running, so even a command that hangs is on record
     started = time.monotonic()
-    try:
-        code, out = c.exec_run(["sh", "-c", EXEC_WRAPPER, "sh", body.cmd])
-    except docker.errors.APIError as e:
-        raise HTTPException(400, e.explanation or str(e))
+    code, out = c.exec_run(["sh", "-c", EXEC_WRAPPER, "sh", body.cmd])
     text = out.decode("utf-8", errors="replace")
     truncated = len(text) > EXEC_MAX_OUTPUT
     return {
@@ -165,10 +242,11 @@ def exec_command(container_id: str, body: ExecRequest):
 
 
 @app.post("/api/containers/{container_id}/{action}")
-def control(container_id: str, action: Literal["start", "stop"]):
+def control(container_id: str, action: Literal["start", "stop", "restart"], request: Request):
     c = get_container(container_id)
-    if action == "stop" and c.id.startswith(SELF_ID):
-        raise HTTPException(409, "refusing to stop the dashboard's own container")
+    if action != "start" and c.id.startswith(SELF_ID):
+        raise HTTPException(409, f"refusing to {action} the dashboard's own container")
+    audit(request, c, action)
     getattr(c, action)()
     return {"status": "ok"}
 

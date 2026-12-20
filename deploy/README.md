@@ -1,6 +1,6 @@
 # Deploying to the homeserver
 
-`update.sh` checks GitHub for new commits on `main`. When there are any, it pulls them and rebuilds the container. When there are none, it does nothing. A cron job runs it every hour. The script works from wherever the repo is cloned; this guide uses `~/homeserver-dash`.
+`update.sh` checks GitHub for new commits on `main`. When there are any and [CI](../.github/workflows/ci.yml) has passed for them, it pulls them, rebuilds the container, and checks that the new version answers. If it doesn't, it rolls back. When there's nothing new, it does nothing. A cron job runs it every hour. The script works from wherever the repo is cloned; this guide uses `~/homeserver-dash`.
 
 ## One-time setup (on the server)
 
@@ -20,8 +20,9 @@
 
 ## What happens on a push
 
-- **New commits:** the script fast-forwards, rebuilds the image, and replaces the container. Old images are pruned.
-- **Build fails:** the old container keeps running. The error is in the log, and the script tries again on its next run.
+- **CI still running or failed:** nothing is deployed. The log says `CI pending` or `CI failure`, and the script checks again next hour.
+- **CI passed:** the script fast-forwards, rebuilds the image (stamped with the commit, shown in the page footer), replaces the container, and waits up to a minute for the new version to answer `/api/health`. Old images are pruned.
+- **Build fails or the new version doesn't answer:** the script goes back to the previous commit and rebuilds it, so the last good version keeps running. The bad commit is written to `.deploy-failed` and skipped until a newer commit arrives. The log says `rolling back`.
 - **Local edits on the server:** if someone edited tracked files on the server, `--ff-only` refuses to merge and nothing changes. Remove the edits with `git status` and `git checkout .`. Untracked files such as `.env` and `docker-compose.override.yml` are never touched.
 
 Everything pushed to `main` goes live within the hour, so push only what works.

@@ -110,6 +110,7 @@ main > section + section { margin-top: 2.5rem; }
 .hold::before { content: ''; position: absolute; inset: 0; transform: scaleX(0); transform-origin: left; transition: transform .15s ease-out; }
 .hold.stop::before { background: #b62324; }
 .hold.start::before { background: #238636; }
+.hold.restart::before { background: #9e6a03; }
 .hold.holding::before { transform: scaleX(1); transition: transform 1.5s linear; }
 .hold span { position: relative; }
 
@@ -127,12 +128,12 @@ main > section + section { margin-top: 2.5rem; }
 }
 .prompt { color: var(--series); font-family: var(--mono); }
 
-/* Ports */
+/* Tables (ports, activity) */
 .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
-.ports { width: 100%; border-collapse: collapse; font-size: .875rem; }
-.ports th { text-align: left; font-size: .75rem; font-weight: 500; color: var(--muted); padding: .6rem 1.25rem; border-bottom: 1px solid var(--border); white-space: nowrap; }
-.ports td { padding: .5rem 1.25rem; border-bottom: 1px solid var(--border); white-space: nowrap; }
-.ports tr:last-child td { border-bottom: 0; }
+.table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+.table th { text-align: left; font-size: .75rem; font-weight: 500; color: var(--muted); padding: .6rem 1.25rem; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.table td { padding: .5rem 1.25rem; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.table tr:last-child td { border-bottom: 0; }
 .narrow-only { display: none; }
 
 /* Touch screens: finger-sized targets */
@@ -157,8 +158,16 @@ main > section + section { margin-top: 2.5rem; }
   .actions > * { flex: 1; }
   .meta { grid-template-columns: 1fr 1fr; gap: .6rem 1rem; }
   .console-out { height: 55vh; }
-  .ports th, .ports td { padding: .5rem .75rem; }
+  .table th, .table td { padding: .5rem .75rem; }
   .wide-only { display: none; }
   .narrow-only { display: inline; }
-  .ports td { white-space: normal; }
+  .table td { white-space: normal; }
 }
+
+/* Activity + footer */
+.activity summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: .5rem; }
+.activity summary::-webkit-details-marker { display: none; }
+.activity summary::before { content: '▸'; color: var(--muted); font-size: .8rem; margin-bottom: .75rem; transition: transform .15s; }
+.activity[open] summary::before { transform: rotate(90deg); }
+.table td.wrap { white-space: normal; word-break: break-word; }
+.page-foot { margin-top: 3rem; text-align: center; font-size: .8rem; }

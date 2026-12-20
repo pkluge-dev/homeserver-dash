@@ -6,3 +6,6 @@ __pycache__/
 # Server-only additions (e.g. the Cloudflare tunnel); never committed
 docker-compose.override.yml
 graphify-out/
+# Local action log (dev runs) and the server's record of a rolled-back commit
+backend/data/
+.deploy-failed

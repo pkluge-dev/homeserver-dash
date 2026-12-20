@@ -1,6 +1,9 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      args:
+        GIT_SHA: ${GIT_SHA:-dev}  # set by deploy/update.sh; shown in the page footer
     ports:
       - "8000:8000"
     environment:
@@ -11,4 +14,9 @@ services:
       # Any directory on the disk to measure; only its filesystem's usage is read. Docker creates it if missing.
       # Set DISK_MOUNT in .env to measure a different disk (e.g. a data drive).
       - ${DISK_MOUNT:-/var/lib/homeserver-dash}:/disk:ro
+      # Action log; a named volume so it survives the container being replaced on every deploy.
+      - data:/app/data
     restart: unless-stopped
+
+volumes:
+  data:

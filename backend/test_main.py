@@ -1,7 +1,7 @@
 # Self-checks. Run inside the container: python test_main.py
 from types import SimpleNamespace
 
-from main import cpu_percent, port_map
+from main import cpu_percent, mem_usage, port_map  # importing must not need a Docker daemon (CI has none)
 
 
 def sample(total, pre_total, system, pre_system, cpus=4):
@@ -30,4 +30,10 @@ stopped = SimpleNamespace(status="exited", ports={}, attrs={"HostConfig": {"Port
 }}})
 assert port_map(stopped) == [{"host": 8443, "proto": "tcp", "target": 443}]
 assert port_map(SimpleNamespace(status="created", ports={}, attrs={"HostConfig": {"PortBindings": None}})) == []
+
+# memory: page cache that can be reclaimed is not "in use" (cgroup v2 and v1 field names)
+assert mem_usage({"memory_stats": {"usage": 500, "limit": 1000, "stats": {"inactive_file": 200}}}) == {"used": 300, "limit": 1000}
+assert mem_usage({"memory_stats": {"usage": 500, "limit": 1000, "stats": {"total_inactive_file": 100}}}) == {"used": 400, "limit": 1000}
+assert mem_usage({"memory_stats": {"usage": 500, "limit": 1000}}) == {"used": 500, "limit": 1000}
+assert mem_usage({"memory_stats": {}}) is None  # container starting or stopping
 print("ok")
