@@ -1,14 +1,30 @@
 import os
+import socket
+import time
 from pathlib import Path
 from typing import Literal
 
 import docker
 import psutil
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 
 app = FastAPI()
 client = docker.from_env()  # talks to the host daemon via the mounted /var/run/docker.sock
+# Docker sets a container's hostname to its short ID, which identifies the dashboard's own container.
+SELF_ID = socket.gethostname()
+
+
+@app.middleware("http")
+async def require_csrf_header(request: Request, call_next):
+    # A custom header can't be sent cross-site without a CORS preflight, which this app never allows,
+    # so any other website open in the browser can't trigger state-changing requests.
+    if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("X-Requested-With") != "homeserver-dash":
+        return JSONResponse({"detail": "missing X-Requested-With header"}, status_code=403)
+    return await call_next(request)
 
 
 @app.get("/api/health")
@@ -16,7 +32,7 @@ def health():
     return {"status": "ok"}
 
 
-# Host root is bind-mounted read-only so disk usage reflects the host, not the container layer.
+# A single host directory is bind-mounted read-only; statvfs on it reports the usage of the whole disk it lives on.
 DISK_PATH = os.environ.get("DISK_PATH", "/")
 
 
@@ -53,6 +69,7 @@ def containers():
             "health": state.get("Health", {}).get("Status"),  # absent when no healthcheck is defined
             "restart_count": c.attrs["RestartCount"],
             "project": c.labels.get("com.docker.compose.project"),
+            "is_self": c.id.startswith(SELF_ID),
         })
     return result
 
@@ -84,9 +101,61 @@ def container_cpu(container_id: str):
     return {"cpu": cpu_percent(c.stats(stream=False))}
 
 
+@app.get("/api/containers/{container_id}/logs")
+def stream_logs(container_id: str, tail: int = 200):
+    stream = get_container(container_id).logs(stream=True, follow=True, tail=max(0, min(tail, 5000)))
+
+    async def gen():
+        try:
+            while (chunk := await run_in_threadpool(next, stream, None)) is not None:
+                yield chunk
+        finally:
+            # Runs when the browser disconnects too: closing the socket unblocks the thread waiting in next().
+            stream.close()
+
+    return StreamingResponse(gen(), media_type="text/plain; charset=utf-8")
+
+
+EXEC_TIMEOUT = 60  # seconds; stops `top`, `tail -f` and the like from holding a server thread forever
+EXEC_MAX_OUTPUT = 100_000  # characters returned to the browser
+# Wraps the command in `timeout` when the container has it (BusyBox or coreutils); the command is passed
+# as an argument, never spliced into the script, so no quoting issues.
+EXEC_WRAPPER = f'if command -v timeout >/dev/null 2>&1; then exec timeout {EXEC_TIMEOUT} sh -c "$1"; else exec sh -c "$1"; fi'
+
+
+class ExecRequest(BaseModel):
+    cmd: str
+
+
+@app.post("/api/containers/{container_id}/exec")
+def exec_command(container_id: str, body: ExecRequest):
+    c = get_container(container_id)
+    if c.status != "running":
+        raise HTTPException(409, "container is not running")
+    if not body.cmd.strip():
+        raise HTTPException(422, "empty command")
+    started = time.monotonic()
+    try:
+        code, out = c.exec_run(["sh", "-c", EXEC_WRAPPER, "sh", body.cmd])
+    except docker.errors.APIError as e:
+        raise HTTPException(400, e.explanation or str(e))
+    text = out.decode("utf-8", errors="replace")
+    truncated = len(text) > EXEC_MAX_OUTPUT
+    return {
+        "exit_code": code,
+        "output": text[-EXEC_MAX_OUTPUT:] if truncated else text,  # keep the tail: errors usually come last
+        "truncated": truncated,
+        # Exit codes differ (GNU timeout: 124, BusyBox: 143), so judge by elapsed time.
+        "timed_out": code != 0 and time.monotonic() - started >= EXEC_TIMEOUT,
+    }
+
+
 @app.post("/api/containers/{container_id}/{action}")
 def control(container_id: str, action: Literal["start", "stop"]):
-    getattr(get_container(container_id), action)()
+    c = get_container(container_id)
+    if action == "stop" and c.id.startswith(SELF_ID):
+        raise HTTPException(409, "refusing to stop the dashboard's own container")
+    getattr(c, action)()
     return {"status": "ok"}
 
 

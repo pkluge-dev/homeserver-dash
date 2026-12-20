@@ -7,6 +7,30 @@ const STATS_MS = 2000
 const HISTORY = 60 // samples kept: 60 × 2 s = 2 min
 
 const gb = b => (b / 1024 ** 3).toFixed(1)
+const MAX_LOG_CHARS = 200_000 // keep the browser responsive on chatty containers
+
+const errorText = async r => (await r.json().catch(() => ({}))).detail || r.statusText
+
+// Every state-changing request carries this header; the server rejects POSTs without it (cross-site protection).
+const post = (url, body) =>
+  fetch(url, {
+    method: 'POST',
+    headers: { 'X-Requested-With': 'homeserver-dash', ...(body && { 'Content-Type': 'application/json' }) },
+    body: body && JSON.stringify(body),
+  }).then(async r => (r.ok ? r.json() : Promise.reject(await errorText(r))))
+
+// Calls fn every ms while the tab is visible; skips hidden tabs and catches up as soon as the tab is shown again.
+function usePoll(fn, ms) {
+  const latest = useRef(fn)
+  latest.current = fn
+  useEffect(() => {
+    const tick = () => { if (!document.hidden) latest.current() }
+    tick()
+    const t = setInterval(tick, ms)
+    document.addEventListener('visibilitychange', tick)
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', tick) }
+  }, [ms])
+}
 
 // Fires onHold only after the button is held for HOLD_MS; releasing early cancels.
 function HoldButton({ onHold, disabled, variant, children }) {
@@ -22,7 +46,7 @@ function HoldButton({ onHold, disabled, variant, children }) {
 
   return (
     <button
-      className={`hold ${variant} ${holding ? 'holding' : ''}`}
+      className={`btn hold ${variant} ${holding ? 'holding' : ''}`}
       disabled={disabled}
       aria-label={`${children} (press and hold)`}
       onPointerDown={start}
@@ -41,13 +65,14 @@ function HoldButton({ onHold, disabled, variant, children }) {
 
 function ContainerPanel({ c, onChange }) {
   const [busy, setBusy] = useState(false)
+  const [open, setOpen] = useState(null) // null | 'logs' | 'terminal'
+  const toggle = view => setOpen(o => (o === view ? null : view))
   const running = c.status === 'running'
   const action = running ? 'stop' : 'start'
 
   const run = () => {
     setBusy(true)
-    fetch(`/api/containers/${c.id}/${action}`, { method: 'POST' })
-      .then(r => { if (!r.ok) alert(`Failed to ${action} ${c.name}: ${r.statusText}`) })
+    post(`/api/containers/${c.id}/${action}`)
       .catch(e => alert(`Failed to ${action} ${c.name}: ${e}`))
       .finally(() => { setBusy(false); onChange() })
   }
@@ -55,27 +80,130 @@ function ContainerPanel({ c, onChange }) {
   const since = running ? c.started_at : c.finished_at
 
   return (
-    <section className="panel">
-      <div className="panel-head">
-        <h2>{c.name}</h2>
-        <HoldButton onHold={run} disabled={busy} variant={action}>{busy ? '…' : running ? 'Stop' : 'Start'}</HoldButton>
-      </div>
-      <p className="status-line">
-        <span className={`status ${running ? 'running' : ''}`}>
-          {c.status}{!running && c.finished_at && ` (code ${c.exit_code})`}
-        </span>
-        {since && <span className="muted">{running ? 'up' : 'since'} {ago(since)}{!running && ' ago'}</span>}
-        {c.health && <span className={`badge ${c.health}`}>{c.health}</span>}
-        {c.oom_killed && <span className="badge unhealthy">out of memory</span>}
-      </p>
-      <dl>
-        <dt>Image</dt><dd>{c.image}</dd>
-        <dt>ID</dt><dd>{c.id}</dd>
-        <dt>Ports</dt><dd>{c.ports.join(', ') || '—'}</dd>
-        <dt>Restarts</dt><dd>{c.restart_count}</dd>
-        <dt>CPU</dt><dd><CpuCheck c={c} running={running} /></dd>
+    <article className="panel">
+      <header className="panel-head">
+        <div className="panel-title">
+          <h3>{c.name}</h3>
+          <span className={`pill ${running ? 'ok' : ''}`}>
+            <span className="dot" aria-hidden="true" />
+            {c.status}{!running && c.finished_at && ` · code ${c.exit_code}`}
+          </span>
+          {c.health && <span className={`pill ${c.health === 'healthy' ? 'ok' : c.health === 'unhealthy' ? 'bad' : 'warn'}`}>{c.health}</span>}
+          {c.oom_killed && <span className="pill bad">out of memory</span>}
+          {since && <span className="muted">{running ? 'up' : 'stopped'} {ago(since)}{!running && ' ago'}</span>}
+        </div>
+        <div className="actions">
+          <button className="btn" aria-expanded={open === 'logs'} onClick={() => toggle('logs')}>Logs</button>
+          <button className="btn" aria-expanded={open === 'terminal'} onClick={() => toggle('terminal')}>Terminal</button>
+          {c.is_self
+            ? <span className="muted self">this dashboard</span>
+            : <HoldButton onHold={run} disabled={busy} variant={action}>{busy ? '…' : running ? 'Stop' : 'Start'}</HoldButton>}
+        </div>
+      </header>
+      <dl className="meta">
+        <div><dt>Image</dt><dd>{c.image}</dd></div>
+        <div><dt>ID</dt><dd className="mono">{c.id}</dd></div>
+        <div><dt>Ports</dt><dd className="mono">{c.ports.join(', ') || '—'}</dd></div>
+        <div><dt>Restarts</dt><dd>{c.restart_count}</dd></div>
+        <div><dt>CPU</dt><dd><CpuCheck c={c} running={running} /></dd></div>
       </dl>
-    </section>
+      {open === 'logs' && <LogViewer c={c} />}
+      {open === 'terminal' && <Terminal c={c} running={running} />}
+    </article>
+  )
+}
+
+// Live log stream; Stop aborts the request, which also makes the server close its Docker log connection.
+function LogViewer({ c }) {
+  const [text, setText] = useState('')
+  const [streaming, setStreaming] = useState(false)
+  const [error, setError] = useState(null)
+  const ctrl = useRef(null)
+  const out = useRef()
+  const stick = useRef(true) // follow new lines only while the user is scrolled to the bottom
+
+  const stop = () => { ctrl.current?.abort(); ctrl.current = null; setStreaming(false) }
+  const start = async () => {
+    stop()
+    const ac = new AbortController()
+    ctrl.current = ac
+    setText(''); setError(null); setStreaming(true); stick.current = true
+    try {
+      const r = await fetch(`/api/containers/${c.id}/logs?tail=200`, { signal: ac.signal })
+      if (!r.ok) throw new Error(await errorText(r))
+      const reader = r.body.getReader()
+      const dec = new TextDecoder()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        setText(t => (t + dec.decode(value, { stream: true })).slice(-MAX_LOG_CHARS))
+      }
+    } catch (e) {
+      if (e.name !== 'AbortError') setError(e.message ?? String(e))
+    } finally {
+      if (ctrl.current === ac) { ctrl.current = null; setStreaming(false) }
+    }
+  }
+  useEffect(() => stop, [])
+  useEffect(() => { if (stick.current && out.current) out.current.scrollTop = out.current.scrollHeight }, [text])
+
+  return (
+    <div className="console">
+      <div className="console-bar">
+        <button className="btn small" onClick={streaming ? stop : start}>{streaming ? 'Stop streaming' : 'Start streaming'}</button>
+        <span className="muted">{streaming ? 'live · last 200 lines + new output' : text ? 'stopped' : ''}</span>
+        {error && <span role="alert" className="muted">failed: {error}</span>}
+      </div>
+      <pre ref={out} className="console-out"
+        onScroll={e => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 30 }}>
+        {text || (streaming ? 'Waiting for output…' : 'Press “Start streaming” to follow the logs.')}
+      </pre>
+    </div>
+  )
+}
+
+// Runs one command per request via `sh -c` (no TTY, no stdin): good for ls, cat, df, env; not for vim or top.
+function Terminal({ c, running }) {
+  const [cmd, setCmd] = useState('')
+  const [entries, setEntries] = useState([])
+  const [busy, setBusy] = useState(false)
+  const out = useRef()
+  useEffect(() => { if (out.current) out.current.scrollTop = out.current.scrollHeight }, [entries])
+
+  const submit = e => {
+    e.preventDefault()
+    if (!cmd.trim() || busy) return
+    const command = cmd
+    setCmd(''); setBusy(true)
+    post(`/api/containers/${c.id}/exec`, { cmd: command })
+      .then(r => ({ cmd: command, ...r }))
+      .catch(err => ({ cmd: command, output: `error: ${err}\n`, exit_code: null }))
+      .then(entry => setEntries(es => [...es.slice(-49), entry]))
+      .finally(() => setBusy(false))
+  }
+
+  return (
+    <div className="console">
+      <pre ref={out} className="console-out" aria-live="polite">
+        {entries.length === 0 && 'Each command runs on its own (cd does not carry over; interactive programs will not work).\n'}
+        {entries.map((e, i) => (
+          <span key={i}>
+            <span className="prompt">$ {e.cmd}</span>{'\n'}
+            {e.truncated && '[output truncated, showing the end]\n'}
+            {e.output}{e.output && !e.output.endsWith('\n') && '\n'}
+            {e.timed_out && '[stopped after 60 s]\n'}
+            {e.exit_code ? `[exit code ${e.exit_code}]\n` : ''}
+          </span>
+        ))}
+      </pre>
+      <form className="console-in" onSubmit={submit}>
+        <span className="prompt" aria-hidden="true">$</span>
+        <input value={cmd} onChange={e => setCmd(e.target.value)} disabled={!running}
+          aria-label={`Command to run in ${c.name}`} autoComplete="off" spellCheck={false}
+          placeholder={running ? 'e.g. ls -la /' : 'Container is not running'} />
+        <button className="btn small" disabled={!running || busy || !cmd.trim()}>{busy ? 'Running…' : 'Run'}</button>
+      </form>
+    </div>
   )
 }
 
@@ -100,7 +228,7 @@ function CpuCheck({ c, running }) {
   }
   return (
     <span className="cpu-check">
-      <button className="small" onClick={check} disabled={!running || state.busy}>
+      <button className="btn small" onClick={check} disabled={!running || state.busy}>
         {state.busy ? 'Measuring…' : 'Check'}
       </button>
       {state.value != null && <span>{state.value}%</span>}
@@ -147,7 +275,7 @@ function Sparkline({ values, label }) {
 function StatTile({ title, value, detail, children }) {
   return (
     <section className="tile">
-      <h2>{title}</h2>
+      <h3>{title}</h3>
       <p className="hero">{value == null ? '—' : `${value.toFixed(0)}%`}</p>
       <p className="detail">{detail || '\u00a0' /* keeps charts aligned across tiles */}</p>
       {children}
@@ -160,24 +288,26 @@ function StatsBar() {
   const [latest, setLatest] = useState(null)
   const [error, setError] = useState(null)
 
+  usePoll(() =>
+    fetch('/api/stats')
+      .then(r => (r.ok ? r.json() : Promise.reject(r.statusText)))
+      .then(s => {
+        setLatest(s)
+        setError(null)
+        setHist(h => ({ cpu: [...h.cpu, s.cpu].slice(-HISTORY), mem: [...h.mem, s.mem.percent].slice(-HISTORY) }))
+      })
+      .catch(e => setError(String(e))), STATS_MS)
+
+  // Samples are assumed STATS_MS apart; a hidden period would break that, so start the history fresh.
   useEffect(() => {
-    const load = () =>
-      fetch('/api/stats')
-        .then(r => (r.ok ? r.json() : Promise.reject(r.statusText)))
-        .then(s => {
-          setLatest(s)
-          setError(null)
-          setHist(h => ({ cpu: [...h.cpu, s.cpu].slice(-HISTORY), mem: [...h.mem, s.mem.percent].slice(-HISTORY) }))
-        })
-        .catch(e => setError(String(e)))
-    load()
-    const t = setInterval(load, STATS_MS)
-    return () => clearInterval(t)
+    const reset = () => { if (document.hidden) setHist({ cpu: [], mem: [] }) }
+    document.addEventListener('visibilitychange', reset)
+    return () => document.removeEventListener('visibilitychange', reset)
   }, [])
 
   return (
     <>
-      {error && <p role="alert">Error loading stats: {error}</p>}
+      {error && <p role="alert" className="error">Error loading stats: {error}</p>}
       <div className="stats">
         <StatTile title="CPU" value={latest?.cpu}>
           <Sparkline values={hist.cpu} label="CPU usage" />
@@ -209,11 +339,7 @@ function App() {
       .then(d => { setContainers(d); setError(null) })
       .catch(e => setError(String(e)))
 
-  useEffect(() => {
-    load()
-    const t = setInterval(load, 5000)
-    return () => clearInterval(t)
-  }, [])
+  usePoll(load, 5000)
 
   const q = query.trim().toLowerCase()
   const shown = containers?.filter(c =>
@@ -221,21 +347,33 @@ function App() {
 
   return (
     <main>
-      <h1>Homeserver Dash</h1>
-      <StatsBar />
-      <input className="search" type="search" placeholder="Search containers by name, image, project or status…"
-        aria-label="Search containers" value={query} onChange={e => setQuery(e.target.value)} />
-      {error && <p role="alert">Error loading containers: {error}</p>}
+      <header className="page-head">
+        <h1>Homeserver Dash</h1>
+      </header>
+      <section aria-labelledby="system-h">
+        <h2 id="system-h" className="section-title">System</h2>
+        <StatsBar />
+      </section>
+      <section aria-labelledby="containers-h">
+        <div className="section-head">
+          <h2 id="containers-h" className="section-title">
+            Containers {containers && <span className="count">{containers.filter(c => c.status === 'running').length}/{containers.length} running</span>}
+          </h2>
+          <input className="search" type="search" placeholder="Search name, image, project, status…"
+            aria-label="Search containers" value={query} onChange={e => setQuery(e.target.value)} />
+        </div>
+        {error && <p role="alert" className="error">Error loading containers: {error}</p>}
       {!containers ? <p>Loading…</p> : shown.length === 0 ? <p>{q ? `No containers match “${query}”.` : 'No containers.'}</p> : (
         Object.entries(Object.groupBy(shown, c => c.project ?? 'Standalone'))
           .sort(([a], [b]) => (a === 'Standalone') - (b === 'Standalone') || a.localeCompare(b))
           .map(([project, list]) => (
-            <section key={project} className="group">
-              <h2 className="group-title">{project}</h2>
+            <section key={project} className="group" aria-label={project}>
+              <h3 className="group-title">{project}</h3>
               <div className="list">{list.map(c => <ContainerPanel key={c.id} c={c} onChange={load} />)}</div>
             </section>
           ))
       )}
+      </section>
     </main>
   )
 }

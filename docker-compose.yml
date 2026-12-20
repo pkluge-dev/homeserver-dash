@@ -4,11 +4,11 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # Linux host: /host. Docker Desktop on Windows: /host/mnt/host/c (the C: drive).
-      DISK_PATH: ${DISK_PATH:-/host}
+      DISK_PATH: /disk
     volumes:
       # Full access to the host's Docker daemon (root-equivalent). Keep this dashboard off the public internet.
       - /var/run/docker.sock:/var/run/docker.sock
-      # Host filesystem, read-only, for disk usage.
-      - /:/host:ro
+      # Any directory on the disk to measure; only its filesystem's usage is read. Docker creates it if missing.
+      # Set DISK_MOUNT in .env to measure a different disk (e.g. a data drive).
+      - ${DISK_MOUNT:-/var/lib/homeserver-dash}:/disk:ro
     restart: unless-stopped
