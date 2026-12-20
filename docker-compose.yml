@@ -3,4 +3,7 @@ services:
     build: .
     ports:
       - "8000:8000"
+    volumes:
+      # Full access to the host's Docker daemon (root-equivalent). Keep this dashboard off the public internet.
+      - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
