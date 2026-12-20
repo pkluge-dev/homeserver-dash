@@ -3,3 +3,5 @@ dist/
 __pycache__/
 .venv/
 .env
+# Server-only additions (e.g. the Cloudflare tunnel); never committed
+docker-compose.override.yml
