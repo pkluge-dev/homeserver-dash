@@ -52,19 +52,60 @@ function ContainerPanel({ c, onChange }) {
       .finally(() => { setBusy(false); onChange() })
   }
 
+  const since = running ? c.started_at : c.finished_at
+
   return (
     <section className="panel">
       <div className="panel-head">
         <h2>{c.name}</h2>
         <HoldButton onHold={run} disabled={busy} variant={action}>{busy ? '…' : running ? 'Stop' : 'Start'}</HoldButton>
       </div>
-      <p className={`status ${running ? 'running' : ''}`}>{c.status}</p>
+      <p className="status-line">
+        <span className={`status ${running ? 'running' : ''}`}>
+          {c.status}{!running && c.finished_at && ` (code ${c.exit_code})`}
+        </span>
+        {since && <span className="muted">{running ? 'up' : 'since'} {ago(since)}{!running && ' ago'}</span>}
+        {c.health && <span className={`badge ${c.health}`}>{c.health}</span>}
+        {c.oom_killed && <span className="badge unhealthy">out of memory</span>}
+      </p>
       <dl>
         <dt>Image</dt><dd>{c.image}</dd>
         <dt>ID</dt><dd>{c.id}</dd>
         <dt>Ports</dt><dd>{c.ports.join(', ') || '—'}</dd>
+        <dt>Restarts</dt><dd>{c.restart_count}</dd>
+        <dt>CPU</dt><dd><CpuCheck c={c} running={running} /></dd>
       </dl>
     </section>
+  )
+}
+
+// "3d 4h", "2h 15m", "40s": the two largest units are enough at a glance.
+function ago(iso) {
+  let s = Math.max(0, Math.floor((Date.now() - new Date(iso)) / 1000))
+  const parts = [['d', 86400], ['h', 3600], ['m', 60], ['s', 1]]
+    .map(([u, n]) => { const v = Math.floor(s / n); s %= n; return [v, u] })
+    .filter(([v]) => v > 0)
+  return parts.length ? parts.slice(0, 2).map(([v, u]) => v + u).join(' ') : '0s'
+}
+
+// On demand only: Docker needs ~1-2 s per container to measure CPU.
+function CpuCheck({ c, running }) {
+  const [state, setState] = useState({ busy: false, value: null, error: null })
+  const check = () => {
+    setState({ busy: true, value: null, error: null })
+    fetch(`/api/containers/${c.id}/cpu`)
+      .then(r => (r.ok ? r.json() : Promise.reject(r.statusText)))
+      .then(d => setState({ busy: false, value: d.cpu, error: null }))
+      .catch(e => setState({ busy: false, value: null, error: String(e) }))
+  }
+  return (
+    <span className="cpu-check">
+      <button className="small" onClick={check} disabled={!running || state.busy}>
+        {state.busy ? 'Measuring…' : 'Check'}
+      </button>
+      {state.value != null && <span>{state.value}%</span>}
+      {state.error && <span role="alert" className="muted">failed: {state.error}</span>}
+    </span>
   )
 }
 
@@ -179,7 +220,14 @@ function App() {
       <StatsBar />
       {error && <p role="alert">Error loading containers: {error}</p>}
       {!containers ? <p>Loading…</p> : containers.length === 0 ? <p>No containers.</p> : (
-        <div className="list">{containers.map(c => <ContainerPanel key={c.id} c={c} onChange={load} />)}</div>
+        Object.entries(Object.groupBy(containers, c => c.project ?? 'Standalone'))
+          .sort(([a], [b]) => (a === 'Standalone') - (b === 'Standalone') || a.localeCompare(b))
+          .map(([project, list]) => (
+            <section key={project} className="group">
+              <h2 className="group-title">{project}</h2>
+              <div className="list">{list.map(c => <ContainerPanel key={c.id} c={c} onChange={load} />)}</div>
+            </section>
+          ))
       )}
     </main>
   )

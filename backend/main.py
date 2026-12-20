@@ -31,27 +31,62 @@ def stats():
     }
 
 
+NEVER = "0001-01-01T00:00:00Z"  # Docker's placeholder for "not set"
+
+
 @app.get("/api/containers")
 def containers():
-    return [
-        {
+    # list() already inspects every container, so all fields below come at no extra cost.
+    result = []
+    for c in client.containers.list(all=True):
+        state = c.attrs["State"]
+        result.append({
             "id": c.short_id,
             "name": c.name,
             "image": c.attrs["Config"]["Image"],
             "status": c.status,
             "ports": sorted({f"{b['HostPort']}->{p}" for p, binds in c.ports.items() if binds for b in binds}),
-        }
-        for c in client.containers.list(all=True)
-    ]
+            "started_at": None if state["StartedAt"] == NEVER else state["StartedAt"],
+            "finished_at": None if state["FinishedAt"] == NEVER else state["FinishedAt"],
+            "exit_code": state["ExitCode"],
+            "oom_killed": state["OOMKilled"],
+            "health": state.get("Health", {}).get("Status"),  # absent when no healthcheck is defined
+            "restart_count": c.attrs["RestartCount"],
+            "project": c.labels.get("com.docker.compose.project"),
+        })
+    return result
+
+
+def get_container(container_id):
+    try:
+        return client.containers.get(container_id)
+    except docker.errors.NotFound:
+        raise HTTPException(404, "container not found")
+
+
+def cpu_percent(s):
+    """CPU % from one Docker stats sample, same formula as `docker stats` (100% = one full core)."""
+    cpu, pre = s["cpu_stats"], s["precpu_stats"]
+    cpu_delta = cpu["cpu_usage"]["total_usage"] - pre.get("cpu_usage", {}).get("total_usage", 0)
+    sys_delta = cpu.get("system_cpu_usage", 0) - pre.get("system_cpu_usage", 0)
+    if cpu_delta <= 0 or sys_delta <= 0:
+        return 0.0
+    cpus = cpu.get("online_cpus") or len(cpu["cpu_usage"].get("percpu_usage") or [1])
+    return round(cpu_delta / sys_delta * cpus * 100, 1)
+
+
+@app.get("/api/containers/{container_id}/cpu")
+def container_cpu(container_id: str):
+    c = get_container(container_id)
+    if c.status != "running":
+        raise HTTPException(409, "container is not running")
+    # Docker waits ~1-2 s to take two samples; FastAPI runs this sync handler in a thread, so other requests aren't blocked.
+    return {"cpu": cpu_percent(c.stats(stream=False))}
 
 
 @app.post("/api/containers/{container_id}/{action}")
 def control(container_id: str, action: Literal["start", "stop"]):
-    try:
-        c = client.containers.get(container_id)
-    except docker.errors.NotFound:
-        raise HTTPException(404, "container not found")
-    getattr(c, action)()
+    getattr(get_container(container_id), action)()
     return {"status": "ok"}
 
 
