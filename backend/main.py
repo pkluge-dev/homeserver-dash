@@ -1,7 +1,9 @@
+import os
 from pathlib import Path
 from typing import Literal
 
 import docker
+import psutil
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 
@@ -12,6 +14,21 @@ client = docker.from_env()  # talks to the host daemon via the mounted /var/run/
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
+
+
+# Host root is bind-mounted read-only so disk usage reflects the host, not the container layer.
+DISK_PATH = os.environ.get("DISK_PATH", "/")
+
+
+@app.get("/api/stats")
+def stats():
+    mem = psutil.virtual_memory()
+    disk = psutil.disk_usage(DISK_PATH)
+    return {
+        "cpu": psutil.cpu_percent(interval=None),  # since previous call; the poll interval is the sample window
+        "mem": {"percent": mem.percent, "used": mem.total - mem.available, "total": mem.total},
+        "disk": {"percent": disk.percent, "used": disk.used, "total": disk.total},
+    }
 
 
 @app.get("/api/containers")
