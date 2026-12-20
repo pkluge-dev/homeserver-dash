@@ -90,7 +90,7 @@ function ContainerPanel({ c, onChange }) {
             <span className="dot" aria-hidden="true" />
             {c.status}{!running && c.finished_at && ` · code ${c.exit_code}`}
           </span>
-          {c.health && <span className={`pill ${c.health === 'healthy' ? 'ok' : c.health === 'unhealthy' ? 'bad' : 'warn'}`}>{c.health}</span>}
+          {running && c.health && <span className={`pill ${c.health === 'healthy' ? 'ok' : c.health === 'unhealthy' ? 'bad' : 'warn'}`}>{c.health}</span>}
           {c.oom_killed && <span className="pill bad">out of memory</span>}
           {since && <span className="muted">{running ? 'up' : 'stopped'} {ago(since)}{!running && ' ago'}</span>}
         </div>
