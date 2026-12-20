@@ -201,6 +201,7 @@ function StatsBar() {
 function App() {
   const [containers, setContainers] = useState(null)
   const [error, setError] = useState(null)
+  const [query, setQuery] = useState('')
 
   const load = () =>
     fetch('/api/containers')
@@ -214,13 +215,19 @@ function App() {
     return () => clearInterval(t)
   }, [])
 
+  const q = query.trim().toLowerCase()
+  const shown = containers?.filter(c =>
+    !q || [c.name, c.image, c.project, c.status, c.id].some(f => f?.toLowerCase().includes(q)))
+
   return (
     <main>
       <h1>Homeserver Dash</h1>
       <StatsBar />
+      <input className="search" type="search" placeholder="Search containers by name, image, project or status…"
+        aria-label="Search containers" value={query} onChange={e => setQuery(e.target.value)} />
       {error && <p role="alert">Error loading containers: {error}</p>}
-      {!containers ? <p>Loading…</p> : containers.length === 0 ? <p>No containers.</p> : (
-        Object.entries(Object.groupBy(containers, c => c.project ?? 'Standalone'))
+      {!containers ? <p>Loading…</p> : shown.length === 0 ? <p>{q ? `No containers match “${query}”.` : 'No containers.'}</p> : (
+        Object.entries(Object.groupBy(shown, c => c.project ?? 'Standalone'))
           .sort(([a], [b]) => (a === 'Standalone') - (b === 'Standalone') || a.localeCompare(b))
           .map(([project, list]) => (
             <section key={project} className="group">
