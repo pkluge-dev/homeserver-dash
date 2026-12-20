@@ -1,6 +1,6 @@
 # Deploying to the homeserver
 
-`update.sh` checks GitHub for new commits on `main`. When there are any, it pulls them and rebuilds the container. When there are none, it does nothing. A cron job runs it every 5 minutes. The script works from wherever the repo is cloned; this guide uses `~/homeserver-dash`.
+`update.sh` checks GitHub for new commits on `main`. When there are any, it pulls them and rebuilds the container. When there are none, it does nothing. A cron job runs it every hour. The script works from wherever the repo is cloned; this guide uses `~/homeserver-dash`.
 
 ## One-time setup (on the server)
 
@@ -14,7 +14,7 @@
 
 2. **Schedule the update check** (`crontab -e`):
    ```
-   */5 * * * * flock -n /tmp/homeserver-dash-update.lock $HOME/homeserver-dash/deploy/update.sh >> $HOME/homeserver-dash-update.log 2>&1
+   0 * * * * flock -n /tmp/homeserver-dash-update.lock $HOME/homeserver-dash/deploy/update.sh >> $HOME/homeserver-dash-update.log 2>&1
    ```
    `flock` stops a second run from starting while a slow build is still going. To check what happened, run `tail ~/homeserver-dash-update.log`.
 
@@ -24,7 +24,7 @@
 - **Build fails:** the old container keeps running. The error is in the log, and the script tries again on its next run.
 - **Local edits on the server:** if someone edited tracked files on the server, `--ff-only` refuses to merge and nothing changes. Remove the edits with `git status` and `git checkout .`. Untracked files such as `.env` and `docker-compose.override.yml` are never touched.
 
-Everything pushed to `main` goes live within about 5 minutes, so push only what works.
+Everything pushed to `main` goes live within the hour, so push only what works.
 
 ## Optional: remote access through a Cloudflare Tunnel
 
