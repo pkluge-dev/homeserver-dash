@@ -1,7 +1,8 @@
 from pathlib import Path
+from typing import Literal
 
 import docker
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 
 app = FastAPI()
@@ -23,8 +24,18 @@ def containers():
             "status": c.status,
             "ports": sorted({f"{b['HostPort']}->{p}" for p, binds in c.ports.items() if binds for b in binds}),
         }
-        for c in client.containers.list()  # running only
+        for c in client.containers.list(all=True)
     ]
+
+
+@app.post("/api/containers/{container_id}/{action}")
+def control(container_id: str, action: Literal["start", "stop"]):
+    try:
+        c = client.containers.get(container_id)
+    except docker.errors.NotFound:
+        raise HTTPException(404, "container not found")
+    getattr(c, action)()
+    return {"status": "ok"}
 
 
 # Serve the built React app; only present inside the Docker image.
