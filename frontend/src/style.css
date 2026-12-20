@@ -23,7 +23,7 @@ body {
   font: 15px/1.5 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
-main { max-width: 1100px; margin: 0 auto; padding: 2.5rem 1.5rem 4rem; }
+main { max-width: 1100px; margin: 0 auto; padding: 2.5rem max(1.5rem, env(safe-area-inset-right)) 4rem max(1.5rem, env(safe-area-inset-left)); }
 h1, h2, h3 { margin: 0; }
 .mono { font-family: var(--mono); font-size: .85em; }
 .muted { color: var(--muted); font-size: .875rem; }
@@ -45,7 +45,7 @@ main > section + section { margin-top: 2.5rem; }
   color: var(--text); background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 7px;
   cursor: pointer; transition: background-color .12s, border-color .12s;
 }
-.btn:hover:not(:disabled) { background: #252a33; border-color: #444b57; }
+@media (hover: hover) { .btn:hover:not(:disabled) { background: #252a33; border-color: #444b57; } }
 .btn:disabled { opacity: .45; cursor: default; }
 .btn[aria-expanded="true"] { border-color: var(--series); color: #fff; }
 .btn.small { padding: .2rem .6rem; font-size: .8rem; }
@@ -62,7 +62,7 @@ main > section + section { margin-top: 2.5rem; }
 .tile h3 { font-size: .85rem; font-weight: 500; color: var(--muted); }
 .hero { margin: .2rem 0 0; font-size: 2.25rem; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
 .detail { margin: 0 0 .5rem; color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
-.spark { position: relative; margin-top: .5rem; touch-action: none; }
+.spark { position: relative; margin-top: .5rem; touch-action: pan-y; }
 .spark svg { display: block; width: 100%; height: 72px; }
 .spark .grid { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .spark .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
@@ -106,7 +106,7 @@ main > section + section { margin-top: 2.5rem; }
 .cpu-check { display: inline-flex; align-items: center; gap: .5rem; font-variant-numeric: tabular-nums; }
 
 /* Press-and-hold button: fill sweeps left→right over 1.5 s, snaps back on early release */
-.hold { position: relative; overflow: hidden; min-width: 5.25rem; user-select: none; touch-action: none; }
+.hold { position: relative; overflow: hidden; min-width: 5.25rem; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; }
 .hold::before { content: ''; position: absolute; inset: 0; transform: scaleX(0); transform-origin: left; transition: transform .15s ease-out; }
 .hold.stop::before { background: #b62324; }
 .hold.start::before { background: #238636; }
@@ -127,16 +127,38 @@ main > section + section { margin-top: 2.5rem; }
 }
 .prompt { color: var(--series); font-family: var(--mono); }
 
-@media (max-width: 600px) {
-  main { padding: 1.5rem 1rem 3rem; }
-  .search { width: 100%; }
-  .actions { width: 100%; }
-  .actions .hold { margin-left: auto; }
-}
-
 /* Ports */
 .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
 .ports { width: 100%; border-collapse: collapse; font-size: .875rem; }
 .ports th { text-align: left; font-size: .75rem; font-weight: 500; color: var(--muted); padding: .6rem 1.25rem; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .ports td { padding: .5rem 1.25rem; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .ports tr:last-child td { border-bottom: 0; }
+.narrow-only { display: none; }
+
+/* Touch screens: finger-sized targets */
+@media (pointer: coarse) {
+  .btn { min-height: 40px; }
+  .btn.small { min-height: 34px; padding: .3rem .75rem; }
+}
+
+/* Phones */
+@media (max-width: 600px) {
+  main { padding: 1.25rem max(1rem, env(safe-area-inset-right)) 3rem max(1rem, env(safe-area-inset-left)); }
+  .page-head { margin-bottom: 1.25rem; }
+  main > section + section { margin-top: 2rem; }
+  /* 16px stops iOS from zooming into focused inputs */
+  .search, .console-in input { width: 100%; font-size: 16px; }
+  .stats { gap: .6rem; }
+  .tile { padding: .85rem 1rem; }
+  .hero { font-size: 1.75rem; }
+  .spark svg { height: 56px; }
+  .panel { padding: .9rem 1rem; }
+  .actions { width: 100%; }
+  .actions > * { flex: 1; }
+  .meta { grid-template-columns: 1fr 1fr; gap: .6rem 1rem; }
+  .console-out { height: 55vh; }
+  .ports th, .ports td { padding: .5rem .75rem; }
+  .wide-only { display: none; }
+  .narrow-only { display: inline; }
+  .ports td { white-space: normal; }
+}

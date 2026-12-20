@@ -123,15 +123,15 @@ function PortsTable({ containers }) {
     <div className="table-wrap">
       <table className="ports">
         <thead>
-          <tr><th scope="col">Host port</th><th scope="col">Protocol</th><th scope="col">Container</th><th scope="col">Container port</th><th scope="col">State</th></tr>
+          <tr><th scope="col">Host port</th><th scope="col" className="wide-only">Protocol</th><th scope="col">Container</th><th scope="col" className="wide-only">Container port</th><th scope="col">State</th></tr>
         </thead>
         <tbody>
           {rows.map(r => (
             <tr key={`${r.host}/${r.proto}/${r.name}`}>
-              <td className="mono">{r.host}</td>
-              <td>{r.proto}</td>
+              <td className="mono">{r.host}<span className="narrow-only muted">/{r.proto}</span></td>
+              <td className="wide-only">{r.proto}</td>
               <td>{r.name}</td>
-              <td className="mono">{r.target}</td>
+              <td className="mono wide-only">{r.target}</td>
               <td><span className={`pill ${r.running ? 'ok' : ''}`}><span className="dot" aria-hidden="true" />{r.running ? 'in use' : 'reserved'}</span></td>
             </tr>
           ))}
@@ -292,7 +292,7 @@ function Sparkline({ values, label }) {
         {hover != null && <line className="cross" x1={x(hover + offset)} x2={x(hover + offset)} y1="0" y2={H} />}
       </svg>
       {hover != null && (
-        <div className="tip" style={{ left: `${(x(hover + offset) / W) * 100}%` }}>
+        <div className="tip" style={{ left: `${Math.min(85, Math.max(15, (x(hover + offset) / W) * 100))}%` }}>
           {values[hover].toFixed(1)}% · {((values.length - 1 - hover) * STATS_MS) / 1000}s ago
         </div>
       )}
