@@ -50,6 +50,20 @@ def stats():
 NEVER = "0001-01-01T00:00:00Z"  # Docker's placeholder for "not set"
 
 
+def port_map(c):
+    """Host ports a container publishes. Running: the actual bindings. Stopped: the configured ones it would claim on start."""
+    src = c.ports if c.status == "running" else (c.attrs["HostConfig"].get("PortBindings") or {})
+    seen, out = set(), []
+    for spec, binds in src.items():
+        target, _, proto = spec.partition("/")
+        for b in binds or []:
+            host = b.get("HostPort") or ""
+            if host.isdigit() and (host, proto) not in seen:  # skips unassigned ports; dedups IPv4/IPv6 twins
+                seen.add((host, proto))
+                out.append({"host": int(host), "proto": proto or "tcp", "target": int(target)})
+    return sorted(out, key=lambda p: (p["host"], p["proto"]))
+
+
 @app.get("/api/containers")
 def containers():
     # list() already inspects every container, so all fields below come at no extra cost.
@@ -61,7 +75,7 @@ def containers():
             "name": c.name,
             "image": c.attrs["Config"]["Image"],
             "status": c.status,
-            "ports": sorted({f"{b['HostPort']}->{p}" for p, binds in c.ports.items() if binds for b in binds}),
+            "ports": port_map(c),
             "started_at": None if state["StartedAt"] == NEVER else state["StartedAt"],
             "finished_at": None if state["FinishedAt"] == NEVER else state["FinishedAt"],
             "exit_code": state["ExitCode"],

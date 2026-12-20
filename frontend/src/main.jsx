@@ -103,13 +103,41 @@ function ContainerPanel({ c, onChange }) {
       <dl className="meta">
         <div><dt>Image</dt><dd>{c.image}</dd></div>
         <div><dt>ID</dt><dd className="mono">{c.id}</dd></div>
-        <div><dt>Ports</dt><dd className="mono">{c.ports.join(', ') || '—'}</dd></div>
+        <div><dt>Ports</dt><dd className="mono">{c.ports.map(p => `${p.host}→${p.target}/${p.proto}`).join(', ') || '—'}</dd></div>
         <div><dt>Restarts</dt><dd>{c.restart_count}</dd></div>
         <div><dt>CPU</dt><dd><CpuCheck c={c} running={running} /></dd></div>
       </dl>
       {open === 'logs' && <LogViewer c={c} />}
       {open === 'terminal' && <Terminal c={c} running={running} />}
     </article>
+  )
+}
+
+// Host ports published by containers (Docker's view: host services like sshd are not visible from here).
+function PortsTable({ containers }) {
+  const rows = containers
+    .flatMap(c => c.ports.map(p => ({ ...p, name: c.name, running: c.status === 'running' })))
+    .sort((a, b) => a.host - b.host || a.proto.localeCompare(b.proto))
+  if (rows.length === 0) return <p className="muted">No published ports.</p>
+  return (
+    <div className="table-wrap">
+      <table className="ports">
+        <thead>
+          <tr><th scope="col">Host port</th><th scope="col">Protocol</th><th scope="col">Container</th><th scope="col">Container port</th><th scope="col">State</th></tr>
+        </thead>
+        <tbody>
+          {rows.map(r => (
+            <tr key={`${r.host}/${r.proto}/${r.name}`}>
+              <td className="mono">{r.host}</td>
+              <td>{r.proto}</td>
+              <td>{r.name}</td>
+              <td className="mono">{r.target}</td>
+              <td><span className={`pill ${r.running ? 'ok' : ''}`}><span className="dot" aria-hidden="true" />{r.running ? 'in use' : 'reserved'}</span></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   )
 }
 
@@ -353,6 +381,10 @@ function App() {
       <section aria-labelledby="system-h">
         <h2 id="system-h" className="section-title">System</h2>
         <StatsBar />
+      </section>
+      <section aria-labelledby="ports-h">
+        <h2 id="ports-h" className="section-title">Ports</h2>
+        {containers ? <PortsTable containers={containers} /> : <p className="muted">Loading…</p>}
       </section>
       <section aria-labelledby="containers-h">
         <div className="section-head">
